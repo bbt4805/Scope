@@ -1,0 +1,53 @@
+# requirements: pandas, requests, python-dotenv, openpyxl (for xlsx), sendgrid (optional)
+import io, os, re, requests, pandas as pd
+from datetime import datetime
+from dotenv import load_dotenv
+load_dotenv()
+
+ATF_LISTING_URL = "https://www.atf.gov/2025-07-complete-listing"  # update monthly or discover dynamically
+LAST_SNAPSHOT = "snapshots/ffl_last.csv"
+OUT_NEW = "outputs/new_ffls.csv"
+
+def discover_file_url():
+    # naive: grab the XLSX link from the monthly “Complete Listing” page (could use BeautifulSoup)
+    html = requests.get(ATF_LISTING_URL, timeout=60).text
+    m = re.search(r'href="([^"]+ffl-list-complete\.xlsx)"', html)
+    if not m: 
+        raise RuntimeError("Could not find XLSX link on ATF page.")
+    return "https://www.atf.gov" + m.group(1)
+
+def load_latest():
+    xlsx_url = discover_file_url()
+    x = requests.get(xlsx_url, timeout=120).content
+    df = pd.read_excel(io.BytesIO(x))
+    # normalize columns seen in recent files; adjust if headers change
+    df.columns = [c.strip().lower() for c in df.columns]
+    # keep key fields only (name, premises address, license number, type, phone, state)
+    keep = [c for c in df.columns if any(k in c for k in ["name","premises","license","type","phone","state","city","zip"])]
+    return df[keep].copy()
+
+def normalize(df):
+    df["license_key"] = df.filter(like="license").iloc[:,0].astype(str).str.replace(r"\D","",regex=True)
+    df["name_norm"] = df.filter(like="name").iloc[:,0].str.upper().str.strip()
+    df["addr_norm"] = (df.filter(like="premises").iloc[:,0].astype(str).str.upper().str.strip())
+    # filter to dealer types (Type 01/02)
+    type_col = [c for c in df.columns if "type" in c][0]
+    df = df[df[type_col].astype(str).str.contains(r"\b0[12]\b")]
+    return df[["license_key","name_norm","addr_norm"] + [c for c in df.columns if c not in ["license_key","name_norm","addr_norm"]]]
+
+def diff_new(curr):
+    if os.path.exists(LAST_SNAPSHOT):
+        prev = pd.read_csv(LAST_SNAPSHOT, dtype=str)
+        merged = curr.merge(prev[["license_key"]], on="license_key", how="left", indicator=True)
+        new = merged[merged["_merge"]=="left_only"].drop(columns=["_merge"])
+    else:
+        new = curr
+    curr.to_csv(LAST_SNAPSHOT, index=False)
+    new.to_csv(OUT_NEW, index=False)
+    return new
+
+if __name__=="__main__":
+    df = load_latest()
+    df = normalize(df)
+    new = diff_new(df)
+    print(f"New FFLs this cycle: {len(new)}")
